@@ -19,9 +19,9 @@ pipeline.
 >   examples. **Read that file when you need implementation detail; this file
 >   is the navigation map.**
 
-> **Last reviewed: 2026-05-02.** Diffusers HEAD `c8eba433a`
-> (`[agents docs] update models.md with class attributes and attention mask`).
-> Blissful-tuner HEAD `6e74139`. Highest-ROI gaps right now are LoRA-format
+> **Last reviewed: 2027-01-01.** Diffusers HEAD `360dfa0`
+> (`Refactor Discrete Diffusion Pipelines and Schedulers to use Common Conventions (#14741)`).
+> Blissful-tuner HEAD `0dce78b`. Highest-ROI gaps right now are LoRA-format
 > converters (broader than blissful-tuner's `convert_lora.py`), inference
 > caches (`first_block_cache`, `taylorseer_cache`, `pyramid_attention_broadcast`),
 > NF4 / torchao base-model quantization for LoRA-on-quantized workflows, and
@@ -39,7 +39,7 @@ pipeline.
 
 ## What blissful-tuner imports from diffusers today
 
-This is the **actual** dependency surface as of `6e74139`.
+This is the **actual** dependency surface as of `0dce78b`.
 `grep -rn "from diffusers" /home/dustin/blissful-tuner/src/` returns ~50 hits
 across ~19 files. Categorized:
 
@@ -76,7 +76,7 @@ from diffusers.utils import BaseOutput, is_torch_version, deprecate, is_scipy_av
 from diffusers.utils.accelerate_utils import apply_forward_hook
 from diffusers.optimization import (                     # LR schedulers
     get_constant_schedule, get_cosine_schedule_with_warmup, ...
-)  # imported by hv_train_network.py:37 and hv_train.py:32
+)  # imported by training/trainer_base.py:35 and hv_train.py:32
 ```
 
 ### Vendored "Modified from diffusers==0.29.2" forks
@@ -91,8 +91,10 @@ attribution. Drift risk is the practical concern: bugs fixed upstream after
 | `hunyuan_model/pipeline_hunyuan_video.py:16` | `diffusers==0.29.2` pipeline base | **Medium** — pipeline API drift, callback shapes |
 | `modules/unet_causal_3d_blocks.py:16` | `diffusers==0.29.2` UNet 3D blocks | **Medium** |
 | `modules/scheduling_flow_match_discrete.py:16` | `diffusers==0.29.2` flow-match (discrete) | **High** — current diffusers has `use_dynamic_shifting` and `shift_terminal` |
-| `qwen_image/qwen_image_utils.py:1056, 1118, 1242` | `FlowMatchDiscreteScheduler`, `retrieve_timesteps`, DPM-Solver helpers | Medium |
+| `qwen_image/qwen_image_utils.py:1056, 1242` (+ `qwen_image/qwen_image_model.py:57`) | `FlowMatchDiscreteScheduler`, `retrieve_timesteps`, DPM-Solver helpers | Medium |
 | `wan/utils/fm_solvers_unipc.py:148–757` | Multiple diffusers schedulers (FlowMatchEulerDiscrete, DDPM, DPMSolverMultistep) | **High** — many `# Copied from` markers; refresh-from-upstream is mechanical |
+| `wan/utils/fm_solvers.py:215–814` | DPMSolverMultistep / FlowMatchEuler / DDPM helpers (`# Copied from` / `# Modified from` markers) | **High** — sibling of `fm_solvers_unipc.py`; same mechanical refresh |
+| `blissful_tuner/scheduling.py:174–1003` | DPMSolverMultistep `set_begin_index`, EulerDiscrete `_convert_to_karras/exponential/beta` (`# Copied from` markers) | Medium — helper-level copies |
 
 Workflow when fixing a bug in any of these: `git -C ~/diffusers log -p src/diffusers/<original_path>` to see what's changed since 0.29.2.
 
@@ -131,7 +133,7 @@ targets:
 
 | File | Highlight |
 |------|-----------|
-| `scheduling_flow_match_euler_discrete.py` | Current Flow-Match Euler. Has `use_dynamic_shifting` (constructor `:95`), `shift_terminal` (`:101`), `_stretch_and_shift_timesteps()` (`:262`), applied in `set_timesteps` (`:347–353`). **None of this exists in blissful-tuner's vendored 0.29.2 copy.** |
+| `scheduling_flow_match_euler_discrete.py` | Current Flow-Match Euler. Has `use_dynamic_shifting` (constructor `:96`), `shift_terminal` (`:102`), `stretch_shift_to_terminal()` (`:262`; **renamed from `_stretch_and_shift_timesteps`**), applied in `set_timesteps` (`:354–361`). **None of this exists in blissful-tuner's vendored 0.29.2 copy.** |
 | `scheduling_flow_match_heun_discrete.py` | Heun variant of flow-match |
 | `scheduling_flow_match_lcm.py` | LCM flavor |
 
@@ -203,13 +205,13 @@ Single file, ~700 lines. Every helper relevant to blissful-tuner:
 | `cast_training_params` | 316 | Cast model params to target dtype |
 | `_set_state_dict_into_text_encoder` | 333 | Load LoRA into text encoder |
 | `_collate_lora_metadata` | 352 | |
-| `compute_density_for_timestep_sampling` | 360 | SD3-style timestep density (logit-normal / mode / uniform / cosmap) |
-| `compute_loss_weighting_for_sd3` | 387 | sigma_sqrt / cosmap / uniform loss weights |
+| `compute_density_for_timestep_sampling` | 368 | SD3-style timestep density (logit-normal / mode / uniform / cosmap) |
+| `compute_loss_weighting_for_sd3` | 395 | sigma_sqrt / cosmap / uniform loss weights |
 | `free_memory` | 405 | GC + cache clear |
 | `offload_models` | 422 | |
 | `parse_buckets_string`, `find_nearest_bucket` | 453, 481 | CLI-string bucket spec (different abstraction from blissful-tuner's TOML) |
 | `get_fsdp_kwargs_from_accelerator`, `wrap_with_fsdp` | 497, 520 | FSDP support |
-| `EMAModel` | 571 | EMA wrapper — **not graph-safe**; allocates new tensors per step |
+| `EMAModel` | 626 | EMA wrapper — **not graph-safe**; allocates new tensors per step |
 
 ### Guiders (`src/diffusers/guiders/`)
 
@@ -248,11 +250,11 @@ For each architecture blissful-tuner trains:
 
 | Architecture | blissful-tuner module | diffusers transformer | diffusers training script | LoRA converter |
 |--------------|------------------------|------------------------|---------------------------|----------------|
-| WAN 2.1 / 2.2 | `src/musubi_tuner/wan/` | `transformer_wan{,_animate,_vace}.py` | none | `loaders/lora_conversion_utils.py:1812, 2065` (incl. `_convert_musubi_wan_lora_to_diffusers` — inverse of blissful-tuner's emitter; useful as roundtrip oracle) |
+| WAN 2.1 / 2.2 | `src/musubi_tuner/wan/` | `transformer_wan{,_animate,_vace}.py` | none | `loaders/lora_conversion_utils.py:1895, 2148` (incl. `_convert_musubi_wan_lora_to_diffusers` — inverse of blissful-tuner's emitter; useful as roundtrip oracle) |
 | HunyuanVideo | `src/musubi_tuner/hunyuan_model/` | `transformer_hunyuan_video.py` | none | `:1566` |
 | HunyuanVideo 1.5 | `src/musubi_tuner/hunyuan_video_1_5/` | `transformer_hunyuan_video15.py` | none | parity check via `lora_pipeline.py` |
 | FramePack | `src/musubi_tuner/frame_pack/` | `transformer_hunyuan_video_framepack.py` | none | none in diffusers |
-| Flux / Flux Kontext | `src/musubi_tuner/flux/` | `transformer_flux.py` | `train_dreambooth_lora_flux.py`, `train_dreambooth_lora_flux_kontext.py` | `:360, 918, 1043, 1344` |
+| Flux / Flux Kontext | `src/musubi_tuner/flux/` | `transformer_flux.py` | `train_dreambooth_lora_flux.py`, `train_dreambooth_lora_flux_kontext.py` | `:380, 946, 1071, 1380` |
 | Flux.2 (incl. Klein 4B / 9B) | `src/musubi_tuner/flux_2/` | `transformer_flux2.py` | `train_dreambooth_lora_flux2{,_klein}{,_img2img}.py` | `:2320, 2462` |
 | Z-Image (Turbo) | `src/musubi_tuner/zimage/` | `transformer_z_image.py` | `train_dreambooth_lora_z_image.py` | `:2647` |
 | Qwen-Image (incl. Edit / Layered) | `src/musubi_tuner/qwen_image/` | `transformer_qwenimage.py` | `train_dreambooth_lora_qwen_image.py` | `:2193` |
@@ -274,11 +276,11 @@ scripts are image-only and don't fit the kohya/musubi cache-then-train flow.
 | LoRA format conversion (kohya / diffusers / comfy) | `convert_lora.py`, `networks/convert_*.py` | `loaders/lora_conversion_utils.py` (broader format graph — see Tier 1) |
 | Training loop | `hv_train_network.py:NetworkTrainer` | each `examples/train_*.py` reimplements per-arch |
 | Mask-weighted loss + prior preservation | `modules/mask_loss.py` | (none — diffusers doesn't have this) |
-| EMA teacher (graph-safe, in-place swap) | `modules/lora_ema_teacher.py:LoRAEmaTeacher` | `training_utils.py:571` `EMAModel` (allocates per step — not torch.compile-safe) |
+| EMA teacher (graph-safe, in-place swap) | `modules/lora_ema_teacher.py:LoRAEmaTeacher` | `training_utils.py:626` `EMAModel` (allocates per step — not torch.compile-safe) |
 | Muon optimizer w/ Newton-Schulz | `optimizers/muon.py`, `muon_util.py` | (none) |
 | Adafactor-fused (stochastic rounding for bf16) | `modules/adafactor_fused.py` | (uses `transformers.optimization.Adafactor`) |
 | RexLR scheduler | `modules/lr_schedulers.py` | already imports `optimization.py` LR helpers |
-| Timestep sampling (`uniform`/`sigmoid`/`shift`/`flux_shift`/`flux2_shift`/`qwen_shift`/`logsnr`/`qinglong_*`) | `hv_train_network.py:320, 997–1100` | `training_utils.py:360` `compute_density_for_timestep_sampling` (**blissful-tuner's docstring literally cites diffusers PR #8528 as the source**) |
+| Timestep sampling (`uniform`/`sigmoid`/`shift`/`flux_shift`/`flux2_shift`/`qwen_shift`/`logsnr`/`qinglong_*`) | `hv_train_network.py:320, 997–1100` | `training_utils.py:368` `compute_density_for_timestep_sampling` (**blissful-tuner's docstring literally cites diffusers PR #8528 as the source**) |
 | Attention dispatch (sdpa / FA2 / SageAttention / CuTe / xformers) | `modules/attention.py:124–260` (enum-string `attn_mode`) | `models/attention_processor.py` (per-arch processor classes — different abstraction) |
 | FP8 quantization | `src/blissful_tuner/fp8_optimization.py` | `quantizers/{bitsandbytes,torchao,quanto,gguf,modelopt}/` |
 | Custom CPU offloading (per-block) | `modules/custom_offloading_utils.py` | `hooks/group_offloading.py` (group-level) |
@@ -300,7 +302,7 @@ These are not "missing features" — intentional patches future PRs proposing
 
 | Divergence | Blissful-tuner | Diffusers | Reason to keep blissful-tuner's version |
 |------------|----------------|-----------|------------------------------------------|
-| EMA strategy | `LoRAEmaTeacher` does **in-place parameter swap** with no new tensor allocation (`modules/lora_ema_teacher.py`) | `EMAModel` clones state at each `.step()` (`training_utils.py:571`) | The in-place swap is `torch.compile`-graph-safe. Allocating per-step would invalidate the compiled graph at every EMA update on the WAN A14B / FLUX.2 trainers. |
+| EMA strategy | `LoRAEmaTeacher` does **in-place parameter swap** with no new tensor allocation (`modules/lora_ema_teacher.py`) | `EMAModel` clones state at each `.step()` (`training_utils.py:626`) | The in-place swap is `torch.compile`-graph-safe. Allocating per-step would invalidate the compiled graph at every EMA update on the WAN A14B / FLUX.2 trainers. |
 | Attention backend dispatch | Single `attn_mode` enum string: `sdpa` / `flash` / `cute` / `sage` / `xformers`; runtime probe of CuTe (`probe_cute_runtime` at `modules/attention.py:50–95`) | Per-arch processor *class* (e.g. `FluxAttnProcessor`, `HunyuanAttnProcessor2_0`) | Diffusers' model is more flexible per-arch but requires a new processor class for every backend × arch pair. The enum-string switch carries one CuTe code path that handles all DiTs, important for sm_120 where CuTe is the only competitive kernel. |
 | Vendored 0.29.2 schedulers | `wan/utils/fm_solvers_unipc.py`, `modules/scheduling_flow_match_discrete.py` | Current `scheduling_flow_match_euler_discrete.py` with `use_dynamic_shifting` | Vendored copies were taken to avoid pinning the entire training stack to whatever diffusers version was current at fork. Refresh is mechanical (`# Copied from` markers); replacement is not. |
 | Sample-during-training is a trainer responsibility | Single `sample_images()` in `hv_train_network.py:1280` with multi-GPU dispatch baked in | Each example script reimplements (no shared utility) | Centralization is what makes "sample on rank 0 only" / `PartialState` dispatch / fp8/blocks-to-swap toggling correct without per-arch boilerplate. |
@@ -311,19 +313,19 @@ These are not "missing features" — intentional patches future PRs proposing
 
 1. **Selective LoRA format converters** from `loaders/lora_conversion_utils.py`.
    _Status: blissful-tuner has its own per-arch converters in `networks/convert_*.py` and `convert_lora.py` covering musubi ↔ diffusers ↔ comfy for some archs._
-   - **Diffusers has more formats**: kohya (`:360`), xlabs (`:918`), BFL control (`:1043`), FAL Kontext (`:1344`), HunyuanVideo (`:1566`), Lumina2 (`:1741`), WAN non-diffusers (`:1812`), WAN-musubi (`:2065` — *the inverse of what blissful-tuner emits*; perfect roundtrip oracle), HiDream (`:2126`), LTXV (`:2134`), LTX2 (`:2142`), Qwen (`:2193`), Flux2 non-diffusers (`:2320`), Kohya Flux2 (`:2462`), Z-Image (`:2647`).
+   - **Diffusers has more formats**: kohya (`:380`), xlabs (`:946`), BFL control (`:1071`), FAL Kontext (`:1380`), HunyuanVideo (`:1602`), Lumina2 (`:1824`), WAN non-diffusers (`:1895`), WAN-musubi (`:2148` — *the inverse of what blissful-tuner emits*; perfect roundtrip oracle), HiDream (`:2209`), LTXV (`:2217`), LTX2 (`:2225`), Qwen (`:2276`), Flux2 non-diffusers (`:2489`), Kohya Flux2 (`:2656`), Z-Image (`:2995`).
    - **Lift order**: start with `_convert_musubi_wan_lora_to_diffusers` as a roundtrip test to validate blissful-tuner's WAN emitter; then pick whichever new formats the user community requests (BFL/FAL for Kontext are the most-asked).
    - **Effort: low.** Each `_convert_*` function is pure-tensor key remapping with no diffusers-runtime dependency; copy into `src/blissful_tuner/lora_format_utils.py` essentially verbatim.
 
-2. **`use_dynamic_shifting` + `_stretch_and_shift_timesteps` from current `scheduling_flow_match_euler_discrete.py`**.
+2. **`use_dynamic_shifting` + `stretch_shift_to_terminal` from current `scheduling_flow_match_euler_discrete.py`**.
    _Status: blissful-tuner's vendored 0.29.2 copy at `modules/scheduling_flow_match_discrete.py` lacks both. WAN-specific UniPC at `wan/utils/fm_solvers_unipc.py` has multiple `# Copied from` markers tied to 0.29.2._
-   - **Diffusers references**: `scheduling_flow_match_euler_discrete.py:95` (constructor arg `use_dynamic_shifting`), `:101` (`shift_terminal`), `:262` (`_stretch_and_shift_timesteps()`), applied in `set_timesteps` at `:347–353`.
+   - **Diffusers references**: `scheduling_flow_match_euler_discrete.py:96` (constructor arg `use_dynamic_shifting`), `:102` (`shift_terminal`), `:262` (`stretch_shift_to_terminal()`, formerly `_stretch_and_shift_timesteps`), applied in `set_timesteps` at `:354–361`.
    - **Why now**: Flux.2 and FLUX-family training at variable resolutions benefits materially from dynamic shift. Without it, `--discrete_flow_shift 12.0` becomes an arch-specific magic number rather than a function of resolution.
    - **Effort: low.** Method is ~30 LOC of pure-tensor math.
 
 3. **`compute_snr` for min-SNR loss weighting**.
    _Status: blissful-tuner doesn't expose min-SNR; loss weighting is currently MSE / Huber + mask only._
-   - **Diffusers reference**: `training_utils.py:76` (~30 LOC, self-contained).
+   - **Diffusers reference**: `training_utils.py:84` (~30 LOC, self-contained).
    - **Integration site**: `modules/loss_utils.py:compute_unreduced_target_loss` already gates on Huber vs MSE; add a `min_snr_gamma` arg threading through to a new `_apply_min_snr_weighting()`.
    - **Effort: low.**
 
@@ -394,7 +396,7 @@ These are not "missing features" — intentional patches future PRs proposing
   `networks.lora_*` with mask-loss-aware merging, LyCORIS bridge, and
   rsLoRA / DoRA flag-as-buffer is incompatible. Replacing it would break
   LoRA / LoHa / LoKr factor persistence.
-- **`training_utils.py:571` `EMAModel`.** `LoRAEmaTeacher` is graph-safe
+- **`training_utils.py:626` `EMAModel`.** `LoRAEmaTeacher` is graph-safe
   (in-place parameter swap, `torch.compile`-friendly). Diffusers' `EMAModel`
   allocates per-step. See "deliberately diverged" above.
 - **`guiders/*` (most).** Blissful-tuner already has CFGZero\*, NAG,
@@ -444,11 +446,11 @@ torch >= 2.1, so it imports fine in `venv314` against the editable torch
 | Top-level pipeline factory | `src/diffusers/pipelines/auto_pipeline.py` |
 | Generic pipeline base | `src/diffusers/pipelines/pipeline_utils.py:DiffusionPipeline` |
 | LoRA load/save mixin | `src/diffusers/loaders/lora_pipeline.py` |
-| **LoRA format converters** (the highest-value file for blissful-tuner) | `src/diffusers/loaders/lora_conversion_utils.py:152, 260, 316, 360, 918, 1043, 1344, 1566, 1741, 1812, 2065, 2126, 2134, 2142, 2193, 2320, 2462, 2647` |
+| **LoRA format converters** (the highest-value file for blissful-tuner) | `src/diffusers/loaders/lora_conversion_utils.py:158, 261, 336, 380, 946, 1071, 1380, 1602, 1824, 1895, 2148, 2209, 2217, 2225, 2276, 2489, 2656, 2995` |
 | PEFT bridge | `src/diffusers/loaders/peft.py` |
-| Training helpers | `src/diffusers/training_utils.py` (`compute_snr:76`, `compute_density_for_timestep_sampling:360`, `compute_loss_weighting_for_sd3:387`, `EMAModel:571`) |
+| Training helpers | `src/diffusers/training_utils.py` (`compute_snr:84`, `compute_density_for_timestep_sampling:368`, `compute_loss_weighting_for_sd3:395`, `EMAModel:626`) |
 | LR schedulers (already imported by blissful-tuner) | `src/diffusers/optimization.py` |
-| Flow-match Euler scheduler (current) | `src/diffusers/schedulers/scheduling_flow_match_euler_discrete.py:95, 101, 262, 347–353` |
+| Flow-match Euler scheduler (current) | `src/diffusers/schedulers/scheduling_flow_match_euler_discrete.py:96, 102, 262, 354–361` |
 | Hook base + state manager | `src/diffusers/hooks/hooks.py:27–167` |
 | Group offloading | `src/diffusers/hooks/group_offloading.py` |
 | Layerwise casting | `src/diffusers/hooks/layerwise_casting.py` |
